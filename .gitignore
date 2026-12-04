@@ -24,3 +24,7 @@ __pycache__/
 *.py[cod]
 .mypy_cache/
 .vscode/
+.streamlit/secrets.toml
+.env
+*.p8
+*.pem

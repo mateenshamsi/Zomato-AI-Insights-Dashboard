@@ -6,6 +6,8 @@ import streamlit as st
 import snowflake.connector
 from openai import OpenAI
 from dotenv import load_dotenv
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 load_dotenv()
 
@@ -29,34 +31,63 @@ client = OpenAI(
 )
 
 
-@st.cache_resource
+# ---------------------------------------------------------------
+# Snowflake connection (key-pair / JWT)
+# ---------------------------------------------------------------
 def get_connection():
+    config = st.secrets["snowflake"]
+
+    private_key = load_pem_private_key(
+        config["private_key"].encode("utf-8"),
+        password=config["private_key_passphrase"].encode("utf-8"),
+    )
+
+    private_key_der = private_key.private_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+
     return snowflake.connector.connect(
-        account=os.getenv("SNOWFLAKE_ACCOUNT"),
-        user=os.getenv("SNOWFLAKE_USER"),
-        password=os.getenv("SNOWFLAKE_PASSWORD"),
-        warehouse=os.getenv("SNOWFLAKE_WAREHOUSE"),
-        database=os.getenv("SNOWFLAKE_DATABASE"),
-        schema="MARTS",
-        role="DBT_ROLE",
-        enable_server_session_keep_alive_auto_detection=False,
+        account=config["account"],
+        user=config["user"],
+        authenticator="SNOWFLAKE_JWT",
+        private_key=private_key_der,
+        warehouse=config["warehouse"],
+        database=config["database"],
+        schema=config["schema"],
+        role=config["role"],
+        login_timeout=30,
+        network_timeout=60,
     )
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def load_schema_description():
-    """Build the table/column list from Snowflake so names never drift."""
-    cur = get_connection().cursor()
-    cur.execute("""
-        SELECT TABLE_NAME, COLUMN_NAME
-        FROM INFORMATION_SCHEMA.COLUMNS
-        WHERE TABLE_SCHEMA = 'MARTS'
-        ORDER BY TABLE_NAME, ORDINAL_POSITION
-    """)
+    """Return the schema as text: TABLE_NAME (COL1, COL2, ...) one per line."""
+    connection = get_connection()
+    cursor = None
+    try:
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT TABLE_NAME, COLUMN_NAME
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = 'MARTS'
+            ORDER BY TABLE_NAME, ORDINAL_POSITION
+        """)
+        rows = cursor.fetchall()
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
     tables = {}
-    for table, column in cur.fetchall():
-        tables.setdefault(table, []).append(column.lower())
-    return "\n".join(f"{t}({', '.join(cols)})" for t, cols in tables.items())
+    for table_name, column_name in rows:
+        tables.setdefault(table_name, []).append(column_name)
+
+    return "\n".join(
+        f"- {table} ({', '.join(cols)})" for table, cols in tables.items()
+    )
 
 
 def get_system_prompt():
@@ -77,6 +108,9 @@ Note: gmv means delivered revenue. Prefer the MART_ tables when they fit the que
 """
 
 
+# ---------------------------------------------------------------
+# Text -> SQL
+# ---------------------------------------------------------------
 def generate_sql(question, previous_sql=None, error=None):
     messages = [
         {"role": "system", "content": get_system_prompt()},
@@ -106,6 +140,7 @@ def generate_sql(question, previous_sql=None, error=None):
     sql = sql.replace("ZOMATO.MARTS.", "").replace("ZOMATO.", "")
     return sql.strip().rstrip(";")
 
+
 def is_safe(sql):
     lowered = sql.lower().strip()
 
@@ -122,14 +157,59 @@ def is_safe(sql):
     return True
 
 
-def run_query(sql):
-    cursor = get_connection().cursor()
+# ---------------------------------------------------------------
+# Run the query and return a clean DataFrame
+# ---------------------------------------------------------------
+def run_query(sql: str) -> pd.DataFrame:
+    connection = get_connection()
     try:
-        return cursor.execute(sql).fetch_pandas_all()
+        cur = connection.cursor()
+        try:
+            cur.execute(sql)
+            columns = [c[0] for c in cur.description]
+            rows = cur.fetchall()
+        finally:
+            cur.close()
     finally:
-        cursor.close()
+        connection.close()
+
+    df = pd.DataFrame(rows, columns=columns)
+
+    # Snowflake returns NUMBER columns as Decimal objects; convert to real numbers
+    for col in df.columns:
+        if df[col].dtype == object:
+            try:
+                df[col] = pd.to_numeric(df[col])
+            except (ValueError, TypeError):
+                pass
+
+    return df
 
 
+def prettify_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """CITY -> City, AVG_DELIVERY_TIME -> Avg Delivery Time, GMV stays GMV."""
+    def pretty(name):
+        words = name.replace("_", " ").split()
+        return " ".join(w if len(w) <= 3 else w.title() for w in words)
+
+    df = df.copy()
+    df.columns = [pretty(c) for c in df.columns]
+    return df
+
+
+def show_table(df: pd.DataFrame):
+    formats = {}
+    for col in df.select_dtypes("number").columns:
+        if pd.api.types.is_integer_dtype(df[col]):
+            formats[col] = "{:,}"
+        else:
+            formats[col] = "{:,.2f}"
+    st.dataframe(df.style.format(formats), hide_index=True, use_container_width=True)
+
+
+# ---------------------------------------------------------------
+# UI
+# ---------------------------------------------------------------
 st.title("Chat with your Zomato Data")
 st.caption(f"Ask in English, {MODEL} writes the SQL, Snowflake runs it")
 
@@ -142,6 +222,7 @@ question = st.text_input(
     "Enter your question here",
     placeholder="e.g. Top 10 restaurants by revenue in Bangalore",
 )
+
 if question:
     sql = generate_sql(question)
     df, error = None, None
@@ -162,8 +243,16 @@ if question:
 
     if df is None:
         st.error(f"Error running query: {error}")
+    elif df.empty:
+        st.info("The query ran but returned no rows.")
     else:
-        st.success(f"{len(df)} rows returned")
-        st.dataframe(df, hide_index=True)
+        df = prettify_columns(df)
+        st.success(f"{len(df)} row(s) returned")
+        show_table(df)
+
+        # Bar chart when the result is label + number
         if len(df.columns) == 2 and pd.api.types.is_numeric_dtype(df.iloc[:, 1]):
-            st.bar_chart(df, x=df.columns[0], y=df.columns[1])
+            try:
+                st.bar_chart(df, x=df.columns[0], y=df.columns[1], sort=False)
+            except TypeError:  # older Streamlit without the `sort` option
+                st.bar_chart(df, x=df.columns[0], y=df.columns[1])
